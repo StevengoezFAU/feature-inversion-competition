@@ -1,0 +1,9 @@
+# Google Colab paths. Data goes to the fast local disk, results go to Google Drive
+# so nothing is lost when the session disconnects.
+
+base_config: default.yaml
+
+paths:
+  features_dir: /content/data/features
+  features_archive_path: /content/data/features_archive.bin
+  output_dir: /content/drive/MyDrive/feature_inversion/outputs
