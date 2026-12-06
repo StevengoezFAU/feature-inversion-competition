@@ -1,8 +1,12 @@
 """Local validation: estimate the competition LPIPS before submitting.
 
-Held out reference images go through the identified encoder and are stored as float16, exactly
-like the competition features. Each reconstruction setting rebuilds them and is scored with
-LPIPS against the real images, so settings can be compared on known ground truth.
+Held out reference images are encoded and stored as float16, exactly like the competition features.
+Each reconstruction setting rebuilds them and is scored with LPIPS against the real images.
+
+With an exact encoder match, the identified encoder makes the validation features. With a surrogate
+(no exact match), a different known encoder (the proxy) makes them, and the surrogate is aligned to the
+proxy with the same method used for the competition. That reproduces the real situation, an encoder
+we do not have, so the score is a fair estimate instead of an optimistic one.
 """
 
 import os
@@ -10,17 +14,34 @@ import time
 
 import torch
 
+from feature_inversion.alignment import align_to_proxy
 from feature_inversion.data import load_reference_batch, read_reference_split
 from feature_inversion.decoder import load_decoder_bundle
-from feature_inversion.encoders import load_selected_encoder
+from feature_inversion.encoders import AlignedEncoder, encode_images, load_selected_encoder
 from feature_inversion.metrics import build_lpips_network, lpips_distance, peak_signal_to_noise_ratio
 from feature_inversion.paths import environment_path, validation_directory, validation_report_path
-from feature_inversion.pipeline import encode_images, reconstruct_batch
+from feature_inversion.pipeline import reconstruct_batch
 from feature_inversion.utils import (ensure_directory, get_device, quantize_to_uint8, record_environment,
                                      save_image_grid, save_json, set_seed)
 
 PREVIEW_COLUMNS = 6
 COMPETITION_SAMPLE_COUNT = 5000
+
+
+def build_validation_encoders(config, encoders, training_paths, device):
+    # Returns the encoders used to reconstruct, the encoder that makes the validation features and a label
+    selection = encoders["selection"]
+    proxy_name = config["validation"].get("proxy_encoder")
+    if selection.get("mode") != "surrogate_alignment" or not proxy_name:
+        return encoders, encoders["aligned"], "selected encoder", None
+    print("Proxy validation: the known encoder", proxy_name, "plays the hidden encoder")
+    proxy_encoder, permutation, scale, history = align_to_proxy(config, encoders["base"], proxy_name,
+                                                                training_paths, device)
+    proxy_encoders = dict(encoders)
+    proxy_encoders["aligned"] = AlignedEncoder(encoders["base"], permutation, scale).to(device).eval()
+    proxy_encoders["permutation"] = permutation
+    proxy_encoders["scale"] = scale
+    return proxy_encoders, proxy_encoder, "proxy " + proxy_name, history
 
 
 def build_validation_settings(config, decoder_available):
@@ -49,8 +70,10 @@ def mean_of(values):
     return float(torch.cat(values).mean())
 
 
-def write_markdown_table(results, path):
+def write_markdown_table(results, path, validation_mode):
     lines = [
+        "Validation mode: " + validation_mode,
+        "",
         "| Setting | LPIPS (alex) | LPIPS (vgg) | PSNR (dB) | Feature error | Seconds per image |",
         "|---|---|---|---|---|---|",
     ]
@@ -69,14 +92,17 @@ def run_validation(config):
     output_directory = ensure_directory(validation_directory(config))
     record_environment(environment_path(config))
 
-    feature_encoder, selection, use_amp = load_selected_encoder(config, device)
+    encoders = load_selected_encoder(config, device)
+    selection = encoders["selection"]
     decoder_bundle = load_decoder_bundle(config, device, selection)
     training_paths, validation_paths = read_reference_split(config)
+    validation_encoders, target_encoder, validation_mode, proxy_history = build_validation_encoders(
+        config, encoders, training_paths, device)
     image_count = min(int(config["validation"]["image_count"]), len(validation_paths))
     validation_images = load_reference_batch(validation_paths[:image_count])
     batch_size = int(config["inversion"]["batch_size"])
-    target_features = encode_images(feature_encoder, validation_images, batch_size, device)
-    print("Validation images:", image_count)
+    target_features = encode_images(target_encoder, validation_images, batch_size, device)
+    print("Validation mode:", validation_mode, "| validation images:", image_count)
 
     lpips_alex_network = build_lpips_network("alex", device)
     lpips_vgg_network = build_lpips_network("vgg", device)
@@ -98,7 +124,7 @@ def run_validation(config):
             batch_targets = target_features[start_position:start_position + batch_size].to(device)
             batch_references = validation_images[start_position:start_position + batch_size].to(device)
             final_images, final_errors, initial_images = reconstruct_batch(
-                batch_targets, feature_encoder, decoder_bundle, settings, use_amp)
+                batch_targets, validation_encoders, decoder_bundle, settings)
             final_images = quantize_to_uint8(final_images)
             lpips_alex_values.append(lpips_distance(lpips_alex_network, final_images, batch_references).cpu())
             lpips_vgg_values.append(lpips_distance(lpips_vgg_network, final_images, batch_references).cpu())
@@ -132,16 +158,19 @@ def run_validation(config):
     report = {
         "encoder": selection["candidate_name"],
         "normalization": selection["normalization"],
+        "validation_mode": validation_mode,
+        "proxy_alignment_history": proxy_history,
         "image_count": image_count,
         "results": results,
         "best_name": best_result["name"],
         "best_setting": best_result["settings"],
     }
     save_json(report, validation_report_path(config))
-    write_markdown_table(results, os.path.join(output_directory, "validation_results.md"))
+    write_markdown_table(results, os.path.join(output_directory, "validation_results.md"), validation_mode)
     save_image_grid(preview_rows, os.path.join(output_directory, "comparison_grid.png"))
 
     print("")
+    print("Validation mode:", validation_mode)
     print("Best setting:", best_result["name"], "| LPIPS alex", round(best_result["lpips_alex"], 4))
     print("Estimated time for all", COMPETITION_SAMPLE_COUNT, "samples on this GPU:", round(estimated_hours, 2), "hours")
     print("Grid rows: real images, then one row per setting in the order above")

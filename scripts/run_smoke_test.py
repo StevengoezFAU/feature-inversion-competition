@@ -2,10 +2,12 @@
 
 import argparse
 import os
+import shutil
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
+from feature_inversion.alignment import run_alignment  # noqa: E402
 from feature_inversion.config import load_config  # noqa: E402
 from feature_inversion.data import list_feature_files  # noqa: E402
 from feature_inversion.decoder import run_decoder_training  # noqa: E402
@@ -21,7 +23,12 @@ def main():
     parser.add_argument("--config", default="configs/default.yaml")
     arguments = parser.parse_args()
     config = load_config(arguments.config, smoke_test=True)
-    print("Smoke test results go to", config["paths"]["output_dir"])
+    output_directory = config["paths"]["output_dir"]
+    # Start clean so every stage really runs (only the smoke test folder, whose name always ends in _smoke)
+    if output_directory.rstrip("/").endswith("_smoke") and os.path.isdir(output_directory):
+        shutil.rmtree(output_directory)
+        print("Previous smoke test results removed")
+    print("Smoke test results go to", output_directory)
     print("Competition feature files:", len(list_feature_files(config)))
 
     print("")
@@ -30,6 +37,9 @@ def main():
     print("")
     print("Stage 1: identification")
     run_identification(config)
+    print("")
+    print("Stage 1b: channel alignment of the surrogate")
+    run_alignment(config)
     print("")
     print("Stage 2: decoder training")
     run_decoder_training(config)

@@ -45,6 +45,15 @@ identification:
   residual_steps: 300
   residual_learning_rate: 0.05
 
+alignment:
+  # Used when no public encoder matches: the closest one (surrogate) is aligned channel by channel
+  surrogate: resnet50_v1_layer1     # closest public encoder in the fingerprint sweep (see the README)
+  statistic_sample_count: 64        # samples used for the order free channel statistics
+  test_sample_count: 32             # samples inverted to refine the matching by spatial correlation
+  rounds: 3
+  steps: 300
+  learning_rate: 0.05
+
 encoder:
   force_name: null                  # set a candidate name here to skip the automatic choice
   force_normalization: null
@@ -58,6 +67,15 @@ decoder:
   l1_weight: 1.0
   lpips_weight: 1.0
   feature_loss_weight: 0.0          # > 0 also asks the decoder output to reproduce the features
+  input_noise: 0.2                  # Gaussian noise on the normalized decoder input (training only)
+  channel_dropout: 0.1              # fraction of input channels set to zero (training only)
+  foreign_probability: 0.5          # share of batches built from a foreign encoder (surrogate mode only)
+  foreign_encoders:                 # aligned to the surrogate like the competition features; never the proxy
+    - resnet152_v1_layer1
+    - resnext101_32x8d_v1_layer1
+    - wide_resnet50_2_v1_layer1
+    - resnext50_32x4d_v1_layer1
+    - resnet50_v2_layer1
   log_interval: 50
   checkpoint_interval: 500
   number_of_workers: 2
@@ -72,13 +90,18 @@ inversion:
 
 validation:
   image_count: 100
+  proxy_encoder: resnet101_v1_layer1  # plays the hidden encoder when a surrogate is used
   extra_settings:                   # each entry overrides the inversion settings above
-    - name: more_steps
-      steps: 600
+    - name: very_short_inversion    # the controls showed that long inversions drift with a wrong encoder
+      steps: 30
     - name: no_total_variation
       total_variation_weight: 0.0
     - name: lower_learning_rate
       learning_rate: 0.02
+    - name: short_inversion         # fewer steps: less time to drift toward the surrogate features
+      steps: 100
+    - name: strong_total_variation
+      total_variation_weight: 0.05
 
 reconstruction:
   use_best_validation_setting: true # use the setting with the lowest validation LPIPS
@@ -97,11 +120,17 @@ smoke_test_overrides:
     residual_top_count: 2
     residual_sample_count: 2
     residual_steps: 10
+  alignment:
+    statistic_sample_count: 8
+    test_sample_count: 4
+    rounds: 1
+    steps: 5
   decoder:
     batch_size: 4
     training_steps: 10
     log_interval: 5
     checkpoint_interval: 5
+    foreign_encoders: [resnet50_v2_layer1]
   inversion:
     steps: 10
     batch_size: 4

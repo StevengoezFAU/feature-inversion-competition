@@ -31,6 +31,10 @@ def selected_encoder_path(config):
     return os.path.join(identification_directory(config), "selected_encoder.json")
 
 
+def alignment_directory(config):
+    return os.path.join(output_directory(config), "alignment")
+
+
 def decoder_directory(config):
     return os.path.join(output_directory(config), "decoder")
 

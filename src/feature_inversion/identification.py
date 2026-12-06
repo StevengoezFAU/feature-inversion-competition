@@ -16,14 +16,13 @@ import torch
 
 from feature_inversion.data import (FEATURE_SHAPE, IMAGE_SIZE, list_feature_files, load_feature_batch,
                                     load_reference_batch, read_reference_split)
-from feature_inversion.encoders import FeatureEncoder, build_backbone
+from feature_inversion.encoders import FeatureEncoder, build_backbone, encode_images
 from feature_inversion.inversion import invert_features
 from feature_inversion.paths import (candidate_report_path, environment_path, feature_profile_path,
                                      identification_directory, selected_encoder_path)
-from feature_inversion.pipeline import encode_images
 from feature_inversion.statistics import compare_summaries, compute_calibration, summarize_features, summary_to_json
-from feature_inversion.utils import (ensure_directory, get_device, record_environment, save_image_grid, save_json,
-                                     set_seed)
+from feature_inversion.utils import (ensure_directory, get_device, load_json, record_environment, save_image_grid,
+                                     save_json, set_seed)
 
 CLEAR_MATCH_MAXIMUM_ERROR = 0.35
 CLEAR_MATCH_RATIO = 0.5
@@ -223,7 +222,16 @@ def run_identification(config):
     if second_result is not None:
         selection["second_best_candidate"] = second_result["candidate_name"]
         selection["second_best_error"] = second_result["relative_error"]
-    save_json(selection, selected_encoder_path(config))
+    previous_selection = None
+    if os.path.exists(selected_encoder_path(config)):
+        previous_selection = load_json(selected_encoder_path(config))
+    keep_alignment = (not clear_match and previous_selection is not None
+                      and previous_selection.get("mode") == "surrogate_alignment")
+    if keep_alignment:
+        # A rerun must not erase the channel alignment made by scripts/01b_align_channels.py
+        print("No clear match, so the existing surrogate alignment is kept in", selected_encoder_path(config))
+    else:
+        save_json(selection, selected_encoder_path(config))
 
     stats_report = []
     for result in ranked_results:
@@ -249,6 +257,7 @@ def run_identification(config):
     else:
         print("Clear match: NO. Look at the preview images in", identification_directory(config))
         print("If none of them looks like a real photo, the encoder is not in the candidate list.")
-        print("Do not spend GPU time on the next stages until this is solved.")
+        print("Next step: scripts/01b_align_channels.py aligns the closest public encoder (the surrogate)")
+        print("to the competition channels and replaces this selection.")
     print("Report saved to", candidate_report_path(config))
     return selection

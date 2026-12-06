@@ -1,9 +1,15 @@
 """Learned decoder: a CNN trained on reference images to map features back to images.
 
-Its output is the starting point of the per image optimization, which then refines it.
+It is trained in the channel order of the base encoder (the surrogate when there is no exact match). When
+the hidden encoder is unknown, part of the training batches come from other public encoders whose channels
+were aligned to the surrogate with the same method used for the competition features. The decoder then
+learns to read aligned features of an encoder it does not know, which is the situation at test time. Random
+noise and channel dropout on its input add more robustness. Its output is the starting point of the per image
+optimization, which then refines it.
 """
 
 import os
+import random
 import time
 
 import torch
@@ -11,12 +17,16 @@ from torch import nn
 
 from feature_inversion.data import (FEATURE_SHAPE, ReferenceImageDataset, load_reference_batch,
                                     read_reference_split, round_to_float16)
-from feature_inversion.encoders import load_selected_encoder
+from feature_inversion.alignment import align_foreign_encoders
+from feature_inversion.encoders import load_selected_encoder, to_base_space
 from feature_inversion.inversion import relative_feature_error
 from feature_inversion.metrics import build_lpips_network
-from feature_inversion.paths import decoder_checkpoint_path, decoder_directory, environment_path, feature_profile_path
-from feature_inversion.utils import (append_csv_rows, ensure_directory, format_duration, get_device, load_json,
+from feature_inversion.paths import decoder_checkpoint_path, decoder_directory, environment_path
+from feature_inversion.utils import (append_csv_rows, ensure_directory, format_duration, get_device,
                                      record_environment, save_image_grid, set_seed)
+
+STATISTIC_IMAGE_COUNT = 64
+STATISTIC_BATCH_SIZE = 16
 
 
 def build_decoder(feature_channels=256, width=256):
@@ -45,12 +55,29 @@ def build_decoder(feature_channels=256, width=256):
     return nn.Sequential(*layers)
 
 
-def load_input_statistics(config, device):
-    # Per channel mean and std of the competition features, used to normalize the decoder input
-    profile = load_json(feature_profile_path(config))
-    input_mean = torch.tensor(profile["channel_mean"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
-    input_std = torch.tensor(profile["channel_std"], dtype=torch.float32, device=device).clamp_min(1e-6)
-    return input_mean, input_std.view(1, -1, 1, 1)
+def compute_input_statistics(feature_encoder, image_paths, device):
+    # Per channel mean and std of the base encoder features, used to normalize the decoder input
+    images = load_reference_batch(image_paths)
+    feature_batches = []
+    with torch.no_grad():
+        for start_position in range(0, images.shape[0], STATISTIC_BATCH_SIZE):
+            batch = images[start_position:start_position + STATISTIC_BATCH_SIZE].to(device)
+            feature_batches.append(round_to_float16(feature_encoder(batch)))
+    features = torch.cat(feature_batches)
+    input_mean = features.mean(dim=(0, 2, 3)).view(1, -1, 1, 1)
+    input_std = features.std(dim=(0, 2, 3)).clamp_min(1e-6).view(1, -1, 1, 1)
+    return input_mean, input_std
+
+
+def perturb_decoder_input(decoder_input, input_noise, channel_dropout):
+    # Training only: makes the decoder tolerate features that do not come from exactly the same encoder
+    if input_noise > 0:
+        decoder_input = decoder_input + input_noise * torch.randn_like(decoder_input)
+    if channel_dropout > 0:
+        keep_shape = (decoder_input.shape[0], decoder_input.shape[1], 1, 1)
+        keep = (torch.rand(keep_shape, device=decoder_input.device) >= channel_dropout).float()
+        decoder_input = decoder_input * keep
+    return decoder_input
 
 
 def decode_features(decoder_bundle, features):
@@ -101,6 +128,22 @@ def save_checkpoint(path, decoder, optimizer, scheduler, scaler, step, settings,
     os.replace(temporary_path, path)
 
 
+def load_foreign_encoders(config, base_encoder, selection, training_paths, device):
+    # Only used with a surrogate. The validation proxy is never used, so the validation stays a fair test.
+    settings = config["decoder"]
+    if selection.get("mode") != "surrogate_alignment" or float(settings.get("foreign_probability", 0.0)) <= 0:
+        return []
+    proxy_name = config["validation"].get("proxy_encoder")
+    foreign_names = []
+    for foreign_name in settings.get("foreign_encoders", []):
+        if foreign_name in [selection["candidate_name"], proxy_name]:
+            print("Foreign encoder", foreign_name, "skipped, it is the surrogate or the validation proxy")
+            continue
+        foreign_names.append(foreign_name)
+    return align_foreign_encoders(config, base_encoder, selection["candidate_name"], foreign_names, training_paths,
+                                  device)
+
+
 def run_decoder_training(config):
     settings = config["decoder"]
     if not settings["enabled"]:
@@ -111,10 +154,20 @@ def run_decoder_training(config):
     output_directory = ensure_directory(decoder_directory(config))
     record_environment(environment_path(config))
 
-    feature_encoder, selection, use_amp = load_selected_encoder(config, device)
-    input_mean, input_std = load_input_statistics(config, device)
+    encoders = load_selected_encoder(config, device)
+    # The decoder always works in the base encoder channel order
+    feature_encoder = encoders["base"]
+    selection = encoders["selection"]
+    use_amp = encoders["use_amp"]
     training_paths, validation_paths = read_reference_split(config)
+    input_mean, input_std = compute_input_statistics(feature_encoder, training_paths[:STATISTIC_IMAGE_COUNT], device)
     print("Training images:", len(training_paths))
+    foreign_encoders = load_foreign_encoders(config, feature_encoder, selection, training_paths, device)
+    foreign_probability = float(settings.get("foreign_probability", 0.0))
+    if len(foreign_encoders) == 0:
+        foreign_probability = 0.0
+    print("Foreign encoders:", len(foreign_encoders), "| share of training batches:", foreign_probability)
+    batch_generator = random.Random(config["seed"])
 
     dataset = ReferenceImageDataset(training_paths, horizontal_flip=True)
     number_of_workers = int(settings["number_of_workers"])
@@ -151,6 +204,9 @@ def run_decoder_training(config):
             if use_amp and len(checkpoint["scaler_state"]) > 0:
                 scaler.load_state_dict(checkpoint["scaler_state"])
             start_step = checkpoint["step"]
+            # Keep the normalization the decoder was trained with
+            input_mean = torch.tensor(checkpoint["input_mean"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
+            input_std = torch.tensor(checkpoint["input_std"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
             print("Resuming decoder training from step", start_step)
         else:
             print("The saved checkpoint is for another encoder or width, training from scratch")
@@ -162,6 +218,8 @@ def run_decoder_training(config):
     l1_weight = float(settings["l1_weight"])
     lpips_weight = float(settings["lpips_weight"])
     feature_loss_weight = float(settings["feature_loss_weight"])
+    input_noise = float(settings.get("input_noise", 0.0))
+    channel_dropout = float(settings.get("channel_dropout", 0.0))
     log_interval = int(settings["log_interval"])
     checkpoint_interval = int(settings["checkpoint_interval"])
     start_time = time.time()
@@ -170,10 +228,16 @@ def run_decoder_training(config):
     for step in range(start_step, training_steps):
         images = next(batch_iterator).to(device, non_blocking=True)
         with torch.no_grad():
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                features = feature_encoder(images)
-            features = round_to_float16(features)
-        decoder_input = (features - input_mean) / input_std
+            if foreign_probability > 0 and batch_generator.random() < foreign_probability:
+                foreign = foreign_encoders[batch_generator.randrange(len(foreign_encoders))]
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    foreign_features = foreign["encoder"](images)
+                features = to_base_space(round_to_float16(foreign_features), foreign["permutation"], foreign["scale"])
+            else:
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    features = feature_encoder(images)
+                features = round_to_float16(features)
+        decoder_input = perturb_decoder_input((features - input_mean) / input_std, input_noise, channel_dropout)
 
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             reconstructions = decoder(decoder_input)

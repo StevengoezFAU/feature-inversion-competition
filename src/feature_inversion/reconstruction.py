@@ -36,8 +36,8 @@ def run_reconstruction(config, start_index=None, end_index=None):
     output_directory = ensure_directory(reconstruction_directory(config))
     record_environment(environment_path(config))
 
-    feature_encoder, selection, use_amp = load_selected_encoder(config, device)
-    decoder_bundle = load_decoder_bundle(config, device, selection)
+    encoders = load_selected_encoder(config, device)
+    decoder_bundle = load_decoder_bundle(config, device, encoders["selection"])
     settings = choose_reconstruction_settings(config)
     if settings["use_decoder"] and decoder_bundle is None:
         print("No trained decoder found, every image starts from gray")
@@ -63,8 +63,7 @@ def run_reconstruction(config, start_index=None, end_index=None):
     for start_position in range(0, len(pending_paths), batch_size):
         batch_paths = pending_paths[start_position:start_position + batch_size]
         target_features = load_feature_batch(batch_paths).to(device)
-        final_images, final_errors, initial_images = reconstruct_batch(
-            target_features, feature_encoder, decoder_bundle, settings, use_amp)
+        final_images, final_errors, initial_images = reconstruct_batch(target_features, encoders, decoder_bundle, settings)
         log_rows = []
         for position in range(len(batch_paths)):
             sample_name = sample_name_from_path(batch_paths[position])

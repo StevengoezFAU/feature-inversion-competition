@@ -6,6 +6,7 @@ import torch
 import torchvision
 from torch import nn
 
+from feature_inversion.data import FEATURE_SHAPE, round_to_float16
 from feature_inversion.paths import selected_encoder_path
 from feature_inversion.utils import load_json
 
@@ -39,6 +40,7 @@ CANDIDATES = {
     "wide_resnet50_2_v2_layer1": resnet_candidate("wide_resnet50_2", "IMAGENET1K_V2"),
     "resnext50_32x4d_v1_layer1": resnet_candidate("resnext50_32x4d", "IMAGENET1K_V1"),
     "resnext50_32x4d_v2_layer1": resnet_candidate("resnext50_32x4d", "IMAGENET1K_V2"),
+    "resnext101_32x8d_v1_layer1": resnet_candidate("resnext101_32x8d", "IMAGENET1K_V1"),
     # VGG third block: 256 channels after two poolings
     "vgg16_relu3_3": vgg_candidate("vgg16", 16),
     "vgg16_conv3_3": vgg_candidate("vgg16", 15),
@@ -150,11 +152,47 @@ class FeatureEncoder(nn.Module):
         return features
 
 
+class AlignedEncoder(nn.Module):
+    # Base encoder output with its channels reordered and rescaled to line up with the competition channels
+    def __init__(self, base_encoder, permutation, scale):
+        super().__init__()
+        self.base_encoder = base_encoder
+        self.register_buffer("permutation", torch.as_tensor(permutation, dtype=torch.long).clone())
+        self.register_buffer("scale", torch.as_tensor(scale, dtype=torch.float32).reshape(1, -1, 1, 1).clone())
+
+    def forward(self, images):
+        return self.base_encoder(images)[:, self.permutation] * self.scale
+
+
+def encode_images(feature_encoder, images, batch_size, device):
+    # Gives features exactly like the competition ones: encoder output stored as float16
+    feature_batches = []
+    with torch.no_grad():
+        for start_position in range(0, images.shape[0], batch_size):
+            batch = images[start_position:start_position + batch_size].to(device)
+            feature_batches.append(round_to_float16(feature_encoder(batch)).cpu())
+    return torch.cat(feature_batches)
+
+
+def to_base_space(target_features, permutation, scale):
+    # Inverse of AlignedEncoder: competition channels go back to the base encoder order and scale
+    base_features = torch.empty_like(target_features)
+    base_features[:, permutation] = target_features / scale.reshape(1, -1, 1, 1)
+    return base_features
+
+
 def uses_amp(config, candidate_name, device):
     return bool(config["inversion"]["use_amp"]) and CANDIDATES[candidate_name]["amp_safe"] and device.type == "cuda"
 
 
+def build_base_encoder(candidate_name, normalization_name, device, calibration_scale=None, calibration_offset=None):
+    backbone = build_backbone(candidate_name, pretrained=True)
+    feature_encoder = FeatureEncoder(backbone, normalization_name, calibration_scale, calibration_offset)
+    return feature_encoder.to(device).eval()
+
+
 def load_selected_encoder(config, device):
+    # Returns the base encoder, the encoder aligned to the competition channels and the alignment itself
     encoder_settings = config["encoder"]
     if encoder_settings.get("force_name"):
         candidate_name = encoder_settings["force_name"]
@@ -167,17 +205,32 @@ def load_selected_encoder(config, device):
     else:
         selection_path = selected_encoder_path(config)
         if not os.path.exists(selection_path):
-            raise FileNotFoundError("Missing " + selection_path + ". Run scripts/01_identify_encoder.py first.")
+            raise FileNotFoundError("Missing " + selection_path + ". Run scripts/01_identify_encoder.py "
+                                    "and scripts/01b_align_channels.py first.")
         selection = load_json(selection_path)
-        print("Using the identified encoder:", selection["candidate_name"], "|", selection["normalization"],
-              "| calibrated:", selection["use_calibration"])
-    backbone = build_backbone(selection["candidate_name"], pretrained=True)
+        print("Using the encoder:", selection["candidate_name"], "|", selection["normalization"],
+              "| mode:", selection.get("mode", "exact_match"))
     calibration_scale = None
     calibration_offset = None
     if selection["use_calibration"]:
         calibration_scale = selection["calibration_scale"]
         calibration_offset = selection["calibration_offset"]
-    feature_encoder = FeatureEncoder(backbone, selection["normalization"], calibration_scale, calibration_offset)
-    feature_encoder = feature_encoder.to(device).eval()
-    use_amp = uses_amp(config, selection["candidate_name"], device)
-    return feature_encoder, selection, use_amp
+    base_encoder = build_base_encoder(selection["candidate_name"], selection["normalization"], device,
+                                      calibration_scale, calibration_offset)
+    channel_count = FEATURE_SHAPE[0]
+    if selection.get("permutation") is not None:
+        permutation = torch.tensor(selection["permutation"], dtype=torch.long, device=device)
+        scale = torch.tensor(selection["permutation_scale"], dtype=torch.float32, device=device)
+        print("Channel alignment loaded: surrogate channels are reordered to match the competition features")
+    else:
+        permutation = torch.arange(channel_count, device=device)
+        scale = torch.ones(channel_count, device=device)
+    aligned_encoder = AlignedEncoder(base_encoder, permutation, scale).to(device).eval()
+    return {
+        "base": base_encoder,
+        "aligned": aligned_encoder,
+        "permutation": permutation,
+        "scale": scale,
+        "selection": selection,
+        "use_amp": uses_amp(config, selection["candidate_name"], device),
+    }
