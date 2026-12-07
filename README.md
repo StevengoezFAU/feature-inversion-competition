@@ -171,28 +171,34 @@ and why the validation tries short inversions and the decoder alone.
 
 ## Results
 
-The table comes from `outputs/validation/validation_results.md` after `03_validate.py`, with ResNet101 V1
-playing the hidden encoder.
+The table comes from `outputs/validation/validation_results.md` after `03_validate.py` on a T4 GPU. ResNet101
+V1 played the hidden encoder on 100 held out images, and its channels were aligned to the surrogate with a
+final relative feature error of 0.551. Every inversion setting starts from the decoder output except
+`inversion_from_gray`, and uses a learning rate of 0.05 and a total variation weight of 0.01 unless its name
+says otherwise.
 
-| Setting | LPIPS (alex) | LPIPS (vgg) | PSNR (dB) | Feature error | Seconds per image |
-|---|---|---|---|---|---|
-| decoder_only | | | | | |
-| inversion_from_gray | | | | | |
-| decoder_plus_inversion | | | | | |
-| very_short_inversion | | | | | |
-| no_total_variation | | | | | |
-| lower_learning_rate | | | | | |
-| short_inversion | | | | | |
-| strong_total_variation | | | | | |
+| Setting | Inversion steps | LPIPS (alex) | LPIPS (vgg) | PSNR (dB) | Feature error | Seconds per image |
+|---|---|---|---|---|---|---|
+| **decoder_only** | 0 | **0.5744** | **0.5786** | 11.48 | 0.7806 | 0.08 |
+| inversion_from_gray | 300 | 0.7524 | 0.6770 | 11.87 | 0.5615 | 0.62 |
+| decoder_plus_inversion | 300 | 0.7055 | 0.6488 | 11.51 | 0.5672 | 0.62 |
+| very_short_inversion | 30 | 0.7749 | 0.6451 | 11.41 | 0.6602 | 0.09 |
+| no_total_variation | 300 | 0.7052 | 0.6496 | 11.51 | 0.5672 | 0.62 |
+| lower_learning_rate (0.02) | 300 | 0.6842 | 0.6301 | 11.54 | 0.5804 | 0.62 |
+| short_inversion | 100 | 0.7167 | 0.6366 | 11.48 | 0.6032 | 0.22 |
+| strong_total_variation (0.05) | 300 | 0.7042 | 0.6487 | 11.53 | 0.5673 | 0.62 |
 
-Channel alignment of the surrogate to the competition features (from `01b_align_channels.py`).
+The decoder alone gave the best LPIPS (0.5744 with AlexNet), so the submission uses it for the 5000 images. The
+validation estimated 0.11 hours for all of them on the T4. Every inversion lowered the feature error and made
+LPIPS worse, between 0.6842 and 0.7749. That agrees with control D of the encoder search: with an encoder that is
+not the hidden one, matching its features pulls the image away from the original. The decoder trained on
+aligned features of five other encoders is what made the difference. Inverting from gray scored 0.7524, the
+decoder alone 0.5744, and a plain gray image 0.9604.
 
-| Round | Relative feature error | Channels reassigned |
-|---|---|---|
-| 0 | | |
-| 1 | | |
-| 2 | | |
-| 3 | | |
+The competition score is probably worse than 0.5744. The hidden encoder of the competition is farther from the
+surrogate than the proxy is. Its alignment ended at a relative error of 0.643 in the search, against 0.551 for
+the proxy. The surrogate alignment history and the final channel order are saved in
+`identification/selected_encoder.json`.
 
 ## How to reproduce
 
@@ -312,6 +318,12 @@ hide the mismatch with the real encoder and favour long inversions that only fit
 makes the local test face the same problem as the competition. Validation also decides the final setting,
 since the reconstruction stage reads the best setting from the validation report.
 
+The first full run of the decoder training diverged. Its loss became `nan` at step 4800 of 8000 and never
+recovered. Since then the training clamps the normalized inputs to a fixed range, keeps alignment scales between
+0.01 and 100 (a channel that is always zero gave a scale of 0), clips the gradient norm, skips any step whose
+loss is not finite, never saves a checkpoint with non finite weights and goes back to the last checkpoint when
+needed. The second run finished all 8000 steps.
+
 Pixels live in logit space, which keeps them inside `[0, 1]` without clipping the gradients. Features are
 rounded to float16 everywhere, so the decoder and the local LPIPS estimate see the same input distribution as
 the competition data. Colab sessions stop, so decoder training saves checkpoints, reconstruction skips the PNG
@@ -322,8 +334,8 @@ files that already exist and every file is written under a temporary name before
 The surrogate is not the hidden encoder. After alignment the features of our reconstructions still differ from
 the targets by a relative error between 0.63 and 0.66 on the tested samples, against 0.11 to 0.14 with the right
 encoder. The reconstructions recover the layout and the large structures better than the fine texture. ResNet101
-V1 is probably closer to the surrogate and to the training encoders of the decoder than the hidden encoder is,
-since they are all torchvision ResNets, so the local LPIPS is likely optimistic. The
+V1 is closer to the surrogate and to the training encoders of the decoder than the hidden encoder is (alignment
+error 0.551 against 0.643), since they are all torchvision ResNets, so the local LPIPS is likely optimistic. The
 local estimate also uses ImageNet images that look like the competition images but are not the same images.
 The clear match threshold of stage 1 (relative error below 0.35 and below half of the next encoder) is a
 heuristic, and the preview images are the final check.
