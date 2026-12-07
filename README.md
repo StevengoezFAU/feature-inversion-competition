@@ -7,6 +7,24 @@ The task gives 5000 feature maps of shape `(256, 64, 64)`, stored as float16. Ea
 Submissions are scored with LPIPS against the hidden originals (lower is better). There are no example
 image and feature pairs and no description of the encoder.
 
+## Quick start (to reproduce the submission)
+
+1. Download the competition features archive from the competition link (it asks for an FAU sign in) and save it
+   in Google Drive as `MyDrive/feature_inversion/features.zip`. Another location works too, by changing
+   `FEATURES_ARCHIVE` in step 2 of the notebook.
+2. Open the notebook in Colab with this link:
+   [run_on_colab.ipynb](https://colab.research.google.com/github/StevengoezFAU/feature-inversion-competition/blob/main/notebooks/run_on_colab.ipynb)
+3. Choose Runtime > Change runtime type > T4 GPU > Save, then Runtime > Run all, and accept the Google Drive
+   permission.
+4. When it finishes, `MyDrive/feature_inversion/outputs/submission.zip` holds the 5000 PNG files in a
+   `submission/` folder, ready to upload. The validation table and every intermediate result are in the same
+   `outputs` folder.
+
+Nothing else has to be edited. The reference images download by themselves from Kaggle
+(`dimensi0n/imagenet-256`). If kagglehub asks for credentials outside Colab, create a Kaggle API token in
+kaggle.com > Settings > API. Every long stage prints its remaining time and resumes after a disconnection when
+Run all is clicked again.
+
 ## Approach
 
 ```mermaid

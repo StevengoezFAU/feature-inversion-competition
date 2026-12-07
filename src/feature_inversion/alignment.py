@@ -23,6 +23,9 @@ from feature_inversion.paths import alignment_directory, environment_path, selec
 from feature_inversion.utils import (ensure_directory, get_device, load_json, record_environment, save_image_grid,
                                      save_json, set_seed)
 
+SCALE_MINIMUM = 1e-2
+SCALE_MAXIMUM = 1e2
+
 
 def channel_rows(features):
     return features.transpose(0, 1).reshape(features.shape[1], -1)
@@ -77,6 +80,11 @@ def match_by_spatial_correlation(target_features, candidate_features):
     return permutation, matched_correlation
 
 
+def channel_scale(target_mean, candidate_mean, permutation):
+    # Ratio of channel means, kept in a sane range: a channel that is always zero must not give 0 or infinity
+    return (target_mean / candidate_mean[permutation].clamp_min(1e-6)).clamp(SCALE_MINIMUM, SCALE_MAXIMUM)
+
+
 def align_channels(base_encoder, statistic_targets, test_targets, reference_images, settings, batch_size):
     device = statistic_targets.device
     target_signatures, target_mean = channel_signatures(statistic_targets)
@@ -95,7 +103,7 @@ def align_channels(base_encoder, statistic_targets, test_targets, reference_imag
     current_images = torch.full((test_targets.shape[0], 3, IMAGE_SIZE, IMAGE_SIZE), 0.5, device=device)
     history = []
     for round_number in range(rounds + 1):
-        scale = target_mean / candidate_mean[permutation].clamp_min(1e-6)
+        scale = channel_scale(target_mean, candidate_mean, permutation)
         aligned_encoder = AlignedEncoder(base_encoder, permutation, scale).to(device).eval()
         current_images, final_errors = invert_features(aligned_encoder, test_targets, current_images,
                                                        inversion_settings, use_amp=False)
@@ -109,7 +117,7 @@ def align_channels(base_encoder, statistic_targets, test_targets, reference_imag
             permutation = new_permutation
         print("  alignment round", round_number, "|", entry)
         history.append(entry)
-    scale = target_mean / candidate_mean[permutation].clamp_min(1e-6)
+    scale = channel_scale(target_mean, candidate_mean, permutation)
     return permutation, scale, history, current_images
 
 

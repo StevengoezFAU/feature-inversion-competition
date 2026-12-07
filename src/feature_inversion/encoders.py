@@ -174,10 +174,15 @@ def encode_images(feature_encoder, images, batch_size, device):
     return torch.cat(feature_batches)
 
 
+MINIMUM_ALIGNMENT_SCALE = 1e-2
+
+
 def to_base_space(target_features, permutation, scale):
-    # Inverse of AlignedEncoder: competition channels go back to the base encoder order and scale
+    # Inverse of AlignedEncoder: competition channels go back to the base encoder order and scale.
+    # A channel that was always zero in the statistics gets scale 0, so the scale is kept away from 0.
     base_features = torch.empty_like(target_features)
-    base_features[:, permutation] = target_features / scale.reshape(1, -1, 1, 1)
+    safe_scale = scale.reshape(1, -1, 1, 1).clamp_min(MINIMUM_ALIGNMENT_SCALE)
+    base_features[:, permutation] = target_features / safe_scale
     return base_features
 
 

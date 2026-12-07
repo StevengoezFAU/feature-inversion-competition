@@ -27,6 +27,10 @@ from feature_inversion.utils import (append_csv_rows, ensure_directory, format_d
 
 STATISTIC_IMAGE_COUNT = 64
 STATISTIC_BATCH_SIZE = 16
+MINIMUM_INPUT_STD = 1e-2
+INPUT_LIMIT = 10.0
+GRADIENT_CLIP_NORM = 1.0
+MAXIMUM_CONSECUTIVE_SKIPS = 50
 
 
 def build_decoder(feature_channels=256, width=256):
@@ -65,8 +69,30 @@ def compute_input_statistics(feature_encoder, image_paths, device):
             feature_batches.append(round_to_float16(feature_encoder(batch)))
     features = torch.cat(feature_batches)
     input_mean = features.mean(dim=(0, 2, 3)).view(1, -1, 1, 1)
-    input_std = features.std(dim=(0, 2, 3)).clamp_min(1e-6).view(1, -1, 1, 1)
+    input_std = features.std(dim=(0, 2, 3)).clamp_min(MINIMUM_INPUT_STD).view(1, -1, 1, 1)
     return input_mean, input_std
+
+
+def normalize_decoder_input(features, input_mean, input_std):
+    # A channel that was almost always zero in the statistics can give huge values later, which overflow in
+    # half precision. Normalized inputs are kept finite and inside a fixed range.
+    normalized = (features.float() - input_mean) / input_std.clamp_min(MINIMUM_INPUT_STD)
+    normalized = torch.nan_to_num(normalized, nan=0.0, posinf=INPUT_LIMIT, neginf=-INPUT_LIMIT)
+    return normalized.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+
+
+def parameters_are_finite(module):
+    for parameter in module.parameters():
+        if not bool(torch.isfinite(parameter).all()):
+            return False
+    return True
+
+
+def state_is_finite(state):
+    for value in state.values():
+        if torch.is_tensor(value) and value.is_floating_point() and not bool(torch.isfinite(value).all()):
+            return False
+    return True
 
 
 def perturb_decoder_input(decoder_input, input_noise, channel_dropout):
@@ -82,7 +108,7 @@ def perturb_decoder_input(decoder_input, input_noise, channel_dropout):
 
 def decode_features(decoder_bundle, features):
     with torch.no_grad():
-        decoder_input = (features.float() - decoder_bundle["input_mean"]) / decoder_bundle["input_std"]
+        decoder_input = normalize_decoder_input(features, decoder_bundle["input_mean"], decoder_bundle["input_std"])
         return decoder_bundle["decoder"](decoder_input).float()
 
 
@@ -93,6 +119,9 @@ def load_decoder_bundle(config, device, selection):
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     if checkpoint["candidate_name"] != selection["candidate_name"]:
         print("The saved decoder was trained for", checkpoint["candidate_name"], "so it is not used")
+        return None
+    if not state_is_finite(checkpoint["decoder_state"]):
+        print("The saved decoder has non finite weights, so it is not used")
         return None
     decoder = build_decoder(FEATURE_SHAPE[0], checkpoint["width"]).to(device)
     decoder.load_state_dict(checkpoint["decoder_state"])
@@ -126,6 +155,25 @@ def save_checkpoint(path, decoder, optimizer, scheduler, scaler, step, settings,
     temporary_path = path + ".tmp"
     torch.save(checkpoint, temporary_path)
     os.replace(temporary_path, path)
+
+
+def load_training_state(checkpoint, decoder, optimizer, scheduler, scaler, use_amp):
+    decoder.load_state_dict(checkpoint["decoder_state"])
+    optimizer.load_state_dict(checkpoint["optimizer_state"])
+    scheduler.load_state_dict(checkpoint["scheduler_state"])
+    if use_amp and len(checkpoint["scaler_state"]) > 0:
+        scaler.load_state_dict(checkpoint["scaler_state"])
+    return checkpoint["step"]
+
+
+def restore_last_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler, use_amp, device):
+    # Checkpoints are only saved with finite weights, so the last one is always usable
+    if not os.path.exists(checkpoint_path):
+        raise RuntimeError("Decoder weights became non finite before the first checkpoint. Lower the learning rate.")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    if not state_is_finite(checkpoint["decoder_state"]):
+        raise RuntimeError("The last decoder checkpoint is not finite. Delete it and train again.")
+    return load_training_state(checkpoint, decoder, optimizer, scheduler, scaler, use_amp)
 
 
 def load_foreign_encoders(config, base_encoder, selection, training_paths, device):
@@ -197,22 +245,24 @@ def run_decoder_training(config):
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
         same_encoder = checkpoint["candidate_name"] == selection["candidate_name"]
         same_width = checkpoint["width"] == int(settings["width"])
-        if same_encoder and same_width:
-            decoder.load_state_dict(checkpoint["decoder_state"])
-            optimizer.load_state_dict(checkpoint["optimizer_state"])
-            scheduler.load_state_dict(checkpoint["scheduler_state"])
-            if use_amp and len(checkpoint["scaler_state"]) > 0:
-                scaler.load_state_dict(checkpoint["scaler_state"])
-            start_step = checkpoint["step"]
+        finite_weights = state_is_finite(checkpoint["decoder_state"])
+        if same_encoder and same_width and finite_weights:
+            start_step = load_training_state(checkpoint, decoder, optimizer, scheduler, scaler, use_amp)
             # Keep the normalization the decoder was trained with
             input_mean = torch.tensor(checkpoint["input_mean"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
             input_std = torch.tensor(checkpoint["input_std"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
             print("Resuming decoder training from step", start_step)
+        elif not finite_weights:
+            print("The saved checkpoint has non finite weights, training from scratch")
         else:
             print("The saved checkpoint is for another encoder or width, training from scratch")
     if start_step >= training_steps:
         print("Decoder already trained for", training_steps, "steps")
         return
+    if start_step == 0:
+        # A finite starting point to go back to if the weights ever become non finite
+        save_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler, 0, settings, selection, input_mean,
+                        input_std)
 
     preview_images = load_reference_batch(validation_paths[:4]).to(device)
     l1_weight = float(settings["l1_weight"])
@@ -222,6 +272,8 @@ def run_decoder_training(config):
     channel_dropout = float(settings.get("channel_dropout", 0.0))
     log_interval = int(settings["log_interval"])
     checkpoint_interval = int(settings["checkpoint_interval"])
+    skipped_steps = 0
+    consecutive_skips = 0
     start_time = time.time()
     decoder.train()
 
@@ -237,7 +289,8 @@ def run_decoder_training(config):
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                     features = feature_encoder(images)
                 features = round_to_float16(features)
-        decoder_input = perturb_decoder_input((features - input_mean) / input_std, input_noise, channel_dropout)
+        decoder_input = perturb_decoder_input(normalize_decoder_input(features, input_mean, input_std), input_noise,
+                                              channel_dropout)
 
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             reconstructions = decoder(decoder_input)
@@ -255,28 +308,50 @@ def run_decoder_training(config):
             feature_error_value = float(feature_error)
 
         optimizer.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
+        if bool(torch.isfinite(loss)):
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(decoder.parameters(), GRADIENT_CLIP_NORM)
+            scaler.step(optimizer)
+            scaler.update()
+            consecutive_skips = 0
+        else:
+            # A non finite loss never reaches the weights
+            skipped_steps += 1
+            consecutive_skips += 1
+            if consecutive_skips >= MAXIMUM_CONSECUTIVE_SKIPS:
+                restored_step = restore_last_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler,
+                                                        use_amp, device)
+                print("Too many non finite steps in a row | restored the checkpoint of step", restored_step)
+                consecutive_skips = 0
         scheduler.step()
 
         completed_steps = step + 1
         if completed_steps % log_interval == 0 or completed_steps == training_steps:
+            if not parameters_are_finite(decoder):
+                restored_step = restore_last_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler,
+                                                        use_amp, device)
+                print("Non finite decoder weights at step", completed_steps, "| restored the checkpoint of step",
+                      restored_step)
             elapsed_seconds = time.time() - start_time
             remaining_seconds = elapsed_seconds / (completed_steps - start_step) * (training_steps - completed_steps)
             print(f"Step {completed_steps}/{training_steps} | loss {loss.item():.4f} | L1 {l1_value.item():.4f} "
-                  f"| LPIPS {lpips_value.item():.4f} | remaining {format_duration(remaining_seconds)}")
+                  f"| LPIPS {lpips_value.item():.4f} | skipped steps {skipped_steps} "
+                  f"| remaining {format_duration(remaining_seconds)}")
             row = [completed_steps, round(loss.item(), 5), round(l1_value.item(), 5), round(lpips_value.item(), 5),
                    round(feature_error_value, 5), scheduler.get_last_lr()[0], round(elapsed_seconds, 1)]
             header = ["step", "loss", "l1", "lpips", "feature_error", "learning_rate", "elapsed_seconds"]
             append_csv_rows(log_path, header, [row])
 
         if completed_steps % checkpoint_interval == 0 or completed_steps == training_steps:
+            if not parameters_are_finite(decoder):
+                restore_last_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler, use_amp, device)
             save_checkpoint(checkpoint_path, decoder, optimizer, scheduler, scaler, completed_steps,
                             settings, selection, input_mean, input_std)
             with torch.no_grad():
                 preview_features = round_to_float16(feature_encoder(preview_images))
-                preview_reconstructions = decoder((preview_features - input_mean) / input_std).float()
+                preview_input = normalize_decoder_input(preview_features, input_mean, input_std)
+                preview_reconstructions = decoder(preview_input).float()
             save_image_grid([preview_images, preview_reconstructions],
                             os.path.join(output_directory, "preview_latest.png"))
             print("Checkpoint saved at step", completed_steps)

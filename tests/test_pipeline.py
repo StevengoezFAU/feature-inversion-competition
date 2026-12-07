@@ -11,9 +11,10 @@ from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
 from feature_inversion.config import load_config  # noqa: E402
+from feature_inversion.alignment import match_by_signatures, match_by_spatial_correlation, channel_signatures  # noqa: E402,E501
 from feature_inversion.decoder import build_decoder  # noqa: E402
 from feature_inversion.download import build_sharepoint_download_urls  # noqa: E402
-from feature_inversion.encoders import FeatureEncoder, build_backbone  # noqa: E402
+from feature_inversion.encoders import AlignedEncoder, FeatureEncoder, build_backbone, to_base_space  # noqa: E402
 from feature_inversion.inversion import invert_features, measure_feature_error  # noqa: E402
 from feature_inversion.statistics import compare_summaries, compute_calibration, summarize_features  # noqa: E402
 from feature_inversion.submission import run_submission  # noqa: E402
@@ -95,3 +96,36 @@ def test_submission_zip(tmp_path):
     with zipfile.ZipFile(zip_path) as archive:
         names = sorted(archive.namelist())
     assert names == ["submission/sample000000.png", "submission/sample000001.png", "submission/sample000002.png"]
+
+
+def test_aligned_encoder_and_base_space_are_inverse():
+    torch.manual_seed(0)
+    backbone = build_backbone("resnet50_v1_layer1", pretrained=False)
+    base_encoder = FeatureEncoder(backbone, "imagenet").eval()
+    permutation = torch.randperm(256)
+    scale = torch.rand(256) + 0.5
+    aligned_encoder = AlignedEncoder(base_encoder, permutation, scale).eval()
+    images = torch.rand(2, 3, 256, 256)
+    with torch.no_grad():
+        base_features = base_encoder(images)
+        aligned_features = aligned_encoder(images)
+    recovered_features = to_base_space(aligned_features, permutation, scale)
+    assert torch.allclose(recovered_features, base_features, atol=1e-5)
+
+
+def test_matching_recovers_a_known_permutation():
+    torch.manual_seed(0)
+    # Smooth random maps with different statistics per channel
+    candidate_features = torch.nn.functional.interpolate(torch.randn(4, 256, 8, 8), size=(32, 32), mode="bilinear")
+    candidate_features = torch.relu(candidate_features + torch.linspace(-1.0, 1.0, 256).view(1, -1, 1, 1))
+    true_permutation = torch.randperm(256)
+    scale = torch.rand(256) + 0.5
+    target_features = candidate_features[:, true_permutation] * scale.view(1, -1, 1, 1)
+    spatial_permutation, matched_correlation = match_by_spatial_correlation(target_features, candidate_features)
+    assert torch.equal(spatial_permutation, true_permutation)
+    assert matched_correlation > 0.999
+    target_signatures, target_mean = channel_signatures(target_features)
+    candidate_signatures, candidate_mean = channel_signatures(candidate_features)
+    signature_permutation = match_by_signatures(target_signatures, candidate_signatures)
+    # The same maps rescaled have the same order and scale free statistics
+    assert float((signature_permutation == true_permutation).float().mean()) > 0.9
